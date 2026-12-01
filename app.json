@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "app",
+    "name": "MyConts",
     "slug": "snack-9a91dc8f-1b29-4528-9016-ccd76e0d2f8f",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -20,6 +20,11 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "8273483a-78e8-4642-b4ee-3d1c19248f93"
+      }
     }
   }
 }
