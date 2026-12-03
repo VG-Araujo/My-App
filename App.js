@@ -1,6 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  createContext,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Alert,
+  AppState,
   FlatList,
   KeyboardAvoidingView,
   Modal,
@@ -13,12 +21,14 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  useColorScheme,
   View,
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import DateTimePicker from "@react-native-community/datetimepicker";
 import * as Clipboard from "expo-clipboard";
 import * as DocumentPicker from "expo-document-picker";
+import * as NavigationBar from "expo-navigation-bar";
 import {
   SafeAreaProvider,
   SafeAreaView,
@@ -28,6 +38,7 @@ import {
 
 const STORAGE_KEY = "minhas_contas_v1";
 const SORT_STORAGE_KEY = "minhas_contas_ordem_v1";
+const THEME_STORAGE_KEY = "minhas_contas_tema_v1";
 
 const CATEGORIAS = [
   "Moradia",
@@ -193,9 +204,39 @@ function normalizarContasImportadas(listaBruta) {
     .filter((item) => item.vencimento && item.melhorDia);
 }
 
+/* ============================ BARRA DE NAVEGAÇÃO (ANDROID) ============================ */
+
+// Mantém a barra do Android (voltar / início / janelas) oculta.
+// Deslizar da borda de baixo mostra a barra por alguns segundos e ela some de novo.
+// "gatilho" muda quando um modal abre/fecha, porque o Android pode reexibir a barra.
+function useBarraNavegacaoOculta(gatilho) {
+  useEffect(() => {
+    if (Platform.OS !== "android") return undefined;
+
+    const ocultar = () => {
+      NavigationBar.setVisibilityAsync("hidden").catch(() => {});
+    };
+
+    ocultar();
+    const sub = AppState.addEventListener("change", (estado) => {
+      if (estado === "active") ocultar();
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== "android") return undefined;
+    const t = setTimeout(() => {
+      NavigationBar.setVisibilityAsync("hidden").catch(() => {});
+    }, 150);
+    return () => clearTimeout(t);
+  }, [gatilho]);
+}
+
 /* ============================ COMPONENTES ============================ */
 
 function DateField({ label, value, onChange }) {
+  const { st, escuro } = useTema();
   const [show, setShow] = useState(false);
 
   const abrir = () => {
@@ -227,8 +268,8 @@ function DateField({ label, value, onChange }) {
           value={isoParaDate(value)}
           mode="date"
           display={Platform.OS === "ios" ? "spinner" : "default"}
-          themeVariant="dark"
-          textColor="#ffffff"
+          themeVariant={escuro ? "dark" : "light"}
+          textColor={escuro ? "#ffffff" : "#000000"}
           onChange={aoMudar}
         />
       )}
@@ -245,6 +286,7 @@ function DateField({ label, value, onChange }) {
 }
 
 function KpiCard({ rotulo, valor, estilo, corValor }) {
+  const { st } = useTema();
   return (
     <View style={[st.kpi, estilo]}>
       <Text style={st.kpiRotulo}>{rotulo}</Text>
@@ -256,6 +298,7 @@ function KpiCard({ rotulo, valor, estilo, corValor }) {
 }
 
 function ContaItem({ conta, editando, onEditar, onPagar, onExcluir }) {
+  const { st } = useTema();
   const cor = COR_CAT[conta.categoria] || COR_CAT.Outros;
 
   return (
@@ -290,7 +333,7 @@ function ContaItem({ conta, editando, onEditar, onPagar, onExcluir }) {
             </View>
           )}
         </View>
-        <Text style={[st.itemValor, conta.paga && { color: "#059669" }]}>
+        <Text style={[st.itemValor, conta.paga && st.itemValorPago]}>
           {formatarMoeda(conta.valor)}
         </Text>
       </View>
@@ -308,32 +351,33 @@ function ContaItem({ conta, editando, onEditar, onPagar, onExcluir }) {
 
       <View style={st.acoes}>
         <TouchableOpacity
-          style={[st.btnAcao, { backgroundColor: "#eff6ff" }]}
+          style={[st.btnAcao, st.btnEditar]}
           onPress={onEditar}
         >
-          <Text style={[st.btnAcaoTxt, { color: "#2563eb" }]}>Editar</Text>
+          <Text style={[st.btnAcaoTxt, st.btnEditarTxt]}>Editar</Text>
         </TouchableOpacity>
         <TouchableOpacity
           style={[
             st.btnAcao,
-            { flex: 1, backgroundColor: conta.paga ? "#e2e8f0" : "#d1fae5" },
+            { flex: 1 },
+            conta.paga ? st.btnReabrir : st.btnPagar,
           ]}
           onPress={onPagar}
         >
           <Text
             style={[
               st.btnAcaoTxt,
-              { color: conta.paga ? "#334155" : "#059669" },
+              conta.paga ? st.btnReabrirTxt : st.btnPagarTxt,
             ]}
           >
             {conta.paga ? "Reabrir" : "✓ Pagar"}
           </Text>
         </TouchableOpacity>
         <TouchableOpacity
-          style={[st.btnAcao, { backgroundColor: "#ffe4e6" }]}
+          style={[st.btnAcao, st.btnExcluir]}
           onPress={onExcluir}
         >
-          <Text style={[st.btnAcaoTxt, { color: "#e11d48" }]}>Excluir</Text>
+          <Text style={[st.btnAcaoTxt, st.btnExcluirTxt]}>Excluir</Text>
         </TouchableOpacity>
       </View>
     </View>
@@ -343,6 +387,7 @@ function ContaItem({ conta, editando, onEditar, onPagar, onExcluir }) {
 /* ============================ TELA PRINCIPAL ============================ */
 
 function MinhasContas() {
+  const { st, cores, escuro, alternarTema } = useTema();
   const [contas, setContas] = useState([]);
   const [carregado, setCarregado] = useState(false);
   const [ordem, setOrdem] = useState("vencimento");
@@ -354,6 +399,322 @@ function MinhasContas() {
   const [f, setF] = useState(formVazio());
 
   // painel de backup: null | "menu" | "colar" | "importar"
+  const [painel, setPainel] = useState(null);
+  const [textoCola, setTextoCola] = useState("");
+  const [importacao, setImportacao] = useState(null);
+
+  const [aviso, setAviso] = useState("");
+  const avisoTimer = useRef(null);
+
+  useBarraNavegacaoOculta(`${formAberto}-${painel}`);
+
+  /* ---------- persistência ---------- */
+  useEffect(() => {
+    (async () => {
+      try {
+        const salvo = await AsyncStorage.getItem(STORAGE_KEY);
+        if (salvo) setContas(JSON.parse(salvo));
+        const o = await AsyncStorage.getItem(SORT_STORAGE_KEY);
+        if (o) setOrdem(o);
+      } catch (e) {}
+      setCarregado(true);
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (carregado) {
+      AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(contas)).catch(() => {});
+    }
+  }, [contas, carregado]);
+
+  useEffect(() => {
+    if (carregado) {
+      AsyncStorage.setItem(SORT_STORAGE_KEY, ordem).catch(() => {});
+    }
+  }, [ordem, carregado]);
+
+  function mostrarAviso(mensagem) {
+    setAviso(mensagem);
+    clearTimeout(avisoTimer.current);
+    avisoTimer.current = setTimeout(() => setAviso(""), 4500);
+  }
+
+  /* ---------- dados derivados ---------- */
+  const contasDoMes = useMemo(() => {
+    return contas
+      .filter((c) => (c.melhorDia || c.vencimento).startsWith(mes))
+      .sort((a, b) => {
+        if (ordem === "melhorDia") {
+          return (
+            a.melhorDia.localeCompare(b.melhorDia) ||
+            a.vencimento.localeCompare(b.vencimento)
+          );
+        }
+        return (
+          a.vencimento.localeCompare(b.vencimento) ||
+          a.melhorDia.localeCompare(b.melhorDia)
+        );
+      });
+  }, [contas, mes, ordem]);
+
+  const { totalPago, totalPendente, totalGeral, percentual } = useMemo(() => {
+    let pago = 0;
+    let pendente = 0;
+    contasDoMes.forEach((c) => {
+      if (c.paga) pago += Number(c.valor);
+      else pendente += Number(c.valor);
+    });
+    const geral = pago + pendente;
+    return {
+      totalPago: pago,
+      totalPendente: pendente,
+      totalGeral: geral,
+      percentual: geral > 0 ? Math.round((pago / geral) * 100) : 0,
+    };
+  }, [contasDoMes]);
+
+  const exibidas = useMemo(
+    () =>
+      contasDoMes.filter((c) => {
+        if (filtro === "pendentes") return !c.paga;
+        if (filtro === "pagas") return c.paga;
+        return true;
+      }),
+    [contasDoMes, filtro],
+  );
+
+  const ehMesAtual = mes === obterMesAtual();
+
+  function alterarMes(delta) {
+    const [ano, m] = mes.split("-").map(Number);
+    const d = new Date(ano, m - 1 + delta, 1);
+    setMes(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`);
+  }
+
+  /* ---------- formulário ---------- */
+  function setCampo(campo, valor) {
+    setF((anterior) => ({ ...anterior, [campo]: valor }));
+  }
+
+  function abrirNovo() {
+    setEdicaoId(null);
+    setF(formVazio());
+    setFormAberto(true);
+  }
+
+  function iniciarEdicao(conta) {
+    setEdicaoId(conta.id);
+    setF({
+      ...formVazio(),
+      categoria: conta.categoria,
+      descricao: conta.descricao,
+      vencimento: conta.vencimento,
+      melhorDia: conta.melhorDia,
+      valor: String(conta.valor).replace(".", ","),
+      recorrente: conta.tipoRecorrencia === "fixa",
+    });
+    setFormAberto(true);
+  }
+
+  function fecharForm() {
+    setFormAberto(false);
+    setEdicaoId(null);
+    setF(formVazio());
+  }
+
+  const contaEmEdicao = edicaoId ? contas.find((c) => c.id === edicaoId) : null;
+  const edicaoParcelada =
+    contaEmEdicao && contaEmEdicao.tipoRecorrencia === "parcelada";
+
+  function salvar() {
+    const valor = parseFloat(String(f.valor).replace(",", "."));
+    const descricao = f.descricao.trim();
+
+    if (
+      !f.categoria ||
+      !descricao ||
+      !f.vencimento ||
+      !f.melhorDia ||
+      !(valor > 0)
+    ) {
+      Alert.alert(
+        "Campos obrigatórios",
+        "Preencha categoria, descrição, as duas datas e um valor maior que zero.",
+      );
+      return;
+    }
+
+    const { categoria, vencimento, melhorDia } = f;
+
+    /* ----- edição ----- */
+    if (edicaoId !== null) {
+      const original = contas.find((c) => c.id === edicaoId);
+      if (!original) {
+        fecharForm();
+        return;
+      }
+
+      const ehParcelada = original.tipoRecorrencia === "parcelada";
+      const aplicarNasFuturas = ehParcelada && f.aplicarFuturas;
+
+      const novas = contas.map((c) => {
+        if (c.id === edicaoId) {
+          if (ehParcelada) {
+            return { ...c, categoria, descricao, vencimento, melhorDia, valor };
+          }
+          const tornouFixa = f.recorrente;
+          return {
+            ...c,
+            categoria,
+            descricao,
+            vencimento,
+            melhorDia,
+            valor,
+            tipoRecorrencia: tornouFixa ? "fixa" : "unica",
+            grupoId: tornouFixa ? c.grupoId || gerarId() : undefined,
+          };
+        }
+
+        if (
+          aplicarNasFuturas &&
+          c.grupoId &&
+          c.grupoId === original.grupoId &&
+          !c.paga &&
+          c.parcelaAtual > original.parcelaAtual
+        ) {
+          return { ...c, categoria, descricao, valor };
+        }
+        return c;
+      });
+
+      setContas(novas);
+      setMes(melhorDia.slice(0, 7));
+      fecharForm();
+      mostrarAviso(
+        aplicarNasFuturas
+          ? `Parcela "${descricao}" e próximas parcelas pendentes atualizadas!`
+          : `Conta "${descricao}" atualizada com sucesso.`,
+      );
+      return;
+    }
+
+    /* ----- criação ----- */
+    const tipo = f.recorrente ? f.tipoRec : "unica";
+    const novas = [...contas];
+
+    if (tipo === "parcelada") {
+      const totalParcelas = Math.max(2, parseInt(f.qtd, 10) || 2);
+      const grupoId = gerarId();
+
+      for (let i = 0; i < totalParcelas; i++) {
+        novas.push({
+          id: gerarId(),
+          grupoId,
+          categoria,
+          descricao,
+          vencimento: adicionarMeses(vencimento, i),
+          melhorDia: adicionarMeses(melhorDia, i),
+          valor,
+          paga: false,
+          tipoRecorrencia: "parcelada",
+          parcelaAtual: i + 1,
+          totalParcelas,
+        });
+      }
+
+      const ultimoMes = adicionarMeses(melhorDia, totalParcelas - 1).slice(
+        0,
+        7,
+      );
+      mostrarAviso(
+        `Parcelamento "${descricao}" adicionado em ${totalParcelas}x (até ${formatarMesAno(
+          ultimoMes,
+        )}).`,
+      );
+    } else if (tipo === "fixa") {
+      novas.push({
+        id: gerarId(),
+        grupoId: gerarId(),
+        categoria,
+        descricao,
+        vencimento,
+        melhorDia,
+        valor,
+        paga: false,
+        tipoRecorrencia: "fixa",
+      });
+      mostrarAviso(
+        `Conta fixa "${descricao}" adicionada. Ao pagá-la, a próxima será criada automaticamente.`,
+      );
+    } else {
+      novas.push({
+        id: gerarId(),
+        categoria,
+        descricao,
+        vencimento,
+        melhorDia,
+        valor,
+        paga: false,
+        tipoRecorrencia: "unica",
+      });
+      mostrarAviso(`Conta "${descricao}" adicionada com sucesso.`);
+    }
+
+    setContas(novas);
+    setMes(melhorDia.slice(0, 7));
+    fecharForm();
+  }
+
+  /* ---------- ações da lista ---------- */
+  function alternarStatus(id) {
+    const alvo = contas.find((c) => c.id === id);
+    if (!alvo) return;
+
+    const marcandoComoPaga = !alvo.paga;
+    const novas = contas.map((c) => (c.id === id ? { ...c, paga: !c.paga } : c));
+
+    if (marcandoComoPaga && alvo.tipoRecorrencia === "fixa") {
+      const proxVencimento = adicionarMeses(alvo.vencimento, 1);
+      const proxMelhorDia = adicionarMeses(alvo.melhorDia, 1);
+      const proxMes = proxMelhorDia.slice(0, 7);
+
+      const jaExiste = novas.some((c) => {
+        const ref = c.melhorDia || c.vencimento;
+        return c.grupoId && c.grupoId === alvo.grupoId && ref.startsWith(proxMes);
+      });
+
+      if (!jaExiste) {
+        novas.push({
+          id: gerarId(),
+          grupoId: alvo.grupoId,
+          categoria: alvo.categoria,
+          descricao: alvo.descricao,
+          vencimento: proxVencimento,
+          melhorDia: proxMelhorDia,
+          valor: alvo.valor,
+          paga: false,
+          tipoRecorrencia: "fixa",
+        });
+        mostrarAviso(
+          `Conta paga! Próxima fatura de "${alvo.descricao}" lançada em ${formatarMesAno(
+            proxMes,
+          )}.`,
+        );
+      }
+    }
+
+    setContas(novas);
+  }
+
+  function excluirConta(conta) {
+    Alert.alert("Excluir conta", `Excluir "${conta.descricao}"?`, [
+      { text: "Cancelar", style: "cancel" },
+      {
+        text: "Excluir",
+        style: "destructive",
+        onPress: () => {
+          if (conta.id === edicaoId) fecharForm();
+          setContas((ainel de backup: null | "menu" | "colar" | "importar"
   const [painel, setPainel] = useState(null);
   const [textoCola, setTextoCola] = useState("");
   const [importacao, setImportacao] = useState(null);
