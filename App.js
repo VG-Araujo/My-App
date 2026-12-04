@@ -11,6 +11,7 @@ import {
   AppState,
   FlatList,
   KeyboardAvoidingView,
+  LayoutAnimation,
   Modal,
   Platform,
   ScrollView,
@@ -39,6 +40,7 @@ import {
 const STORAGE_KEY = "minhas_contas_v1";
 const SORT_STORAGE_KEY = "minhas_contas_ordem_v1";
 const THEME_STORAGE_KEY = "minhas_contas_tema_v1";
+const RENDAS_STORAGE_KEY = "minhas_contas_rendas_v1";
 
 const CATEGORIAS = [
   "Moradia",
@@ -129,6 +131,11 @@ function formatarMesAno(anoMes) {
   return `${MESES[mes - 1]} de ${ano}`;
 }
 
+function formatarMesCurto(anoMes) {
+  const [ano, mes] = anoMes.split("-").map(Number);
+  return `${MESES[mes - 1].slice(0, 3)}/${ano}`;
+}
+
 function adicionarMeses(dataISO, mesesParaAdicionar) {
   if (!dataISO) return "";
   const [ano, mes, dia] = dataISO.split("-").map(Number);
@@ -204,11 +211,447 @@ function normalizarContasImportadas(listaBruta) {
     .filter((item) => item.vencimento && item.melhorDia);
 }
 
+/* RENDAS: INICIO */
+
+const formRendaVazio = () => ({
+  modo: "simples",
+  descricao: "",
+  valor: "",
+  data: "",
+  fixa: false,
+  dia: "",
+  total: "",
+  pct: "40",
+  dia1: "20",
+  dia2: "5",
+  mesSeguinte: true,
+  mesSeguinteManual: false,
+  incluirMesAnterior: false,
+});
+
+function diaValido(d) {
+  return Number.isInteger(d) && d >= 1 && d <= 31;
+}
+
+function mesAnterior(mes) {
+  const [a, m] = mes.split("-").map(Number);
+  const d = new Date(a, m - 2, 1);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+}
+
+function proximoMes(mes) {
+  const [a, m] = mes.split("-").map(Number);
+  const d = new Date(a, m, 1);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+}
+
+function dataNoMes(mes, diaDesejado) {
+  const [a, m] = mes.split("-").map(Number);
+  const ultimo = new Date(a, m, 0).getDate();
+  const dia = Math.min(Math.max(1, diaDesejado), ultimo);
+  return `${mes}-${pad(dia)}`;
+}
+
+function arred(n) {
+  return Math.round(n * 100) / 100;
+}
+
+// Entradas que acontecem em um mês.
+// Quando uma entrada é a 2ª parcela de um salário dividido com "mesSeguinte",
+// a data de recebimento cai no mês atual, mas sua competência (salário de referência)
+// pertence ao mês anterior (ex.: 40% em 20/11 e 60% em 05/12 = salário de Novembro).
+function ocorrenciasRendas(rendas, mes) {
+  const saida = [];
+  rendas.forEach((r) => {
+    const recebidas = r.recebidas || {};
+    if (r.tipo === "fixa") {
+      if (r.inicio > mes) return;
+      if (r.fim && r.fim < mes) return;
+      const data = dataNoMes(mes, r.dia);
+      const ehParte2MesSeguinte =
+        r.salarioParte === 2 && Boolean(r.mesSeguinte);
+      const competencia = ehParte2MesSeguinte ? mesAnterior(mes) : mes;
+      saida.push({
+        key: `${r.id}_${mes}`,
+        renda: r,
+        data,
+        competencia,
+        recebida: !!recebidas[mes],
+      });
+    } else {
+      if (!r.data || !r.data.startsWith(mes)) return;
+      saida.push({
+        key: `${r.id}_${mes}`,
+        renda: r,
+        data: r.data,
+        competencia: mes,
+        recebida: !!recebidas[mes],
+      });
+    }
+  });
+  return saida.sort(
+    (a, b) =>
+      a.data.localeCompare(b.data) ||
+      a.renda.descricao.localeCompare(b.renda.descricao),
+  );
+}
+
+// Divide um salário em duas parcelas (ex.: 40% + 60%)
+function calcularDivisao(f) {
+  const total = parseFloat(String(f.total).replace(",", "."));
+  const pct = parseFloat(String(f.pct).replace(",", "."));
+  if (!(total > 0) || !(pct > 0 && pct < 100)) return null;
+  const v1 = Math.round(total * pct) / 100;
+  const v2 = arred(total - v1);
+  return { v1, v2, p1: pct, p2: arred(100 - pct) };
+}
+
+function pctTexto(p) {
+  return String(p).replace(".", ",");
+}
+
+function novaRendaFixa(descricao, valor, dia, inicio, extras = {}) {
+  return {
+    id: gerarId(),
+    descricao,
+    valor,
+    tipo: "fixa",
+    data: "",
+    dia,
+    inicio,
+    fim: null,
+    recebidas: {},
+    ...extras,
+  };
+}
+
+// Cria o par de parcelas vinculadas ao mesmo salário (ex.: 40% em 20/11 e 60% em 05/12).
+function criarParSalarioDividido({
+  descricao,
+  total,
+  pct,
+  dia1,
+  dia2,
+  mesSeguinte,
+  competenciaInicio,
+  incluirMesAnterior = false,
+}) {
+  const div = calcularDivisao({ total, pct });
+  const grupoId = gerarId();
+  const salarioTotal = arred(parseFloat(String(total).replace(",", ".")));
+  const inicioParte1 = competenciaInicio;
+  const inicioParte2 = mesSeguinte
+    ? incluirMesAnterior
+      ? competenciaInicio
+      : proximoMes(competenciaInicio)
+    : competenciaInicio;
+
+  const metadados = {
+    salarioGrupoId: grupoId,
+    salarioBaseNome: descricao,
+    salarioTotal,
+    dia1,
+    dia2,
+    mesSeguinte,
+  };
+
+  return [
+    novaRendaFixa(
+      `${descricao} (${pctTexto(div.p1)}%)`,
+      div.v1,
+      dia1,
+      inicioParte1,
+      {
+        ...metadados,
+        salarioPct: div.p1,
+        salarioParte: 1,
+      },
+    ),
+    novaRendaFixa(
+      `${descricao} (${pctTexto(div.p2)}%)`,
+      div.v2,
+      dia2,
+      inicioParte2,
+      {
+        ...metadados,
+        salarioPct: div.p2,
+        salarioParte: 2,
+      },
+    ),
+  ];
+}
+
+// Edita uma entrada mensal a partir de "mes": meses anteriores ficam como estavam.
+function editarRendaFixa(rendas, original, mes, dados) {
+  if (original.inicio >= mes) {
+    return rendas.map((r) => (r.id === original.id ? { ...r, ...dados } : r));
+  }
+  const antigas = {};
+  const futuras = {};
+  Object.keys(original.recebidas || {}).forEach((k) => {
+    if (k < mes) antigas[k] = original.recebidas[k];
+    else futuras[k] = original.recebidas[k];
+  });
+  const novas = rendas.map((r) =>
+    r.id === original.id
+      ? { ...r, fim: mesAnterior(mes), recebidas: antigas }
+      : r,
+  );
+  novas.push({
+    ...original,
+    ...dados,
+    id: gerarId(),
+    inicio: mes,
+    recebidas: futuras,
+  });
+  return novas;
+}
+
+// Localiza a parcela (1 ou 2) de um salário dividido ativa para o mês de pagamento informado.
+function buscarParcelaSalario(rendas, grupoId, parte, mesPagamento) {
+  const candidatas = rendas.filter(
+    (r) => r.salarioGrupoId === grupoId && r.salarioParte === parte,
+  );
+  if (candidatas.length === 0) return null;
+  const ativa = candidatas.find(
+    (r) => r.inicio <= mesPagamento && (!r.fim || r.fim >= mesPagamento),
+  );
+  if (ativa) return ativa;
+  return candidatas.sort((a, b) => b.inicio.localeCompare(a.inicio))[0];
+}
+
+// Edita um salário dividido inteiro a partir da competência escolhida (ex.: Dezembro),
+// preservando a 2ª parcela do mês anterior (ex.: 05/12 referente a Novembro).
+function editarSalarioDividido(
+  rendas,
+  grupoId,
+  compAlvo,
+  { descricao, total, pct, dia1, dia2, mesSeguinte },
+) {
+  const div = calcularDivisao({ total, pct });
+  const salarioTotal = arred(parseFloat(String(total).replace(",", ".")));
+  const mesPag1 = compAlvo;
+  const orig1 = buscarParcelaSalario(rendas, grupoId, 1, mesPag1);
+
+  const probe2 = rendas.find(
+    (r) => r.salarioGrupoId === grupoId && r.salarioParte === 2,
+  );
+  const mesSeguinteOrig = probe2 ? Boolean(probe2.mesSeguinte) : mesSeguinte;
+  const mesPag2Orig = mesSeguinteOrig ? proximoMes(compAlvo) : compAlvo;
+  const mesPag2Novo = mesSeguinte ? proximoMes(compAlvo) : compAlvo;
+  const orig2 = buscarParcelaSalario(rendas, grupoId, 2, mesPag2Orig);
+
+  const metadados = {
+    salarioGrupoId: grupoId,
+    salarioBaseNome: descricao,
+    salarioTotal,
+    dia1,
+    dia2,
+    mesSeguinte,
+  };
+
+  let atualizadas = [...rendas];
+
+  if (orig1) {
+    atualizadas = editarRendaFixa(atualizadas, orig1, mesPag1, {
+      ...metadados,
+      descricao: `${descricao} (${pctTexto(div.p1)}%)`,
+      valor: div.v1,
+      dia: dia1,
+      salarioPct: div.p1,
+      salarioParte: 1,
+    });
+  }
+
+  if (orig2) {
+    const dadosParte2 = {
+      ...metadados,
+      descricao: `${descricao} (${pctTexto(div.p2)}%)`,
+      valor: div.v2,
+      dia: dia2,
+      salarioPct: div.p2,
+      salarioParte: 2,
+    };
+
+    if (orig2.inicio >= mesPag2Orig) {
+      atualizadas = atualizadas.map((r) =>
+        r.id === orig2.id
+          ? { ...r, ...dadosParte2, inicio: mesPag2Novo }
+          : r,
+      );
+    } else {
+      const antigas = {};
+      const futuras = {};
+      Object.keys(orig2.recebidas || {}).forEach((k) => {
+        if (k < mesPag2Orig) antigas[k] = orig2.recebidas[k];
+        else if (k >= mesPag2Novo) futuras[k] = orig2.recebidas[k];
+      });
+      atualizadas = atualizadas.map((r) =>
+        r.id === orig2.id
+          ? { ...r, fim: mesAnterior(mesPag2Orig), recebidas: antigas }
+          : r,
+      );
+      atualizadas.push({
+        ...orig2,
+        ...dadosParte2,
+        id: gerarId(),
+        inicio: mesPag2Novo,
+        fim: null,
+        recebidas: futuras,
+      });
+    }
+  }
+
+  return atualizadas;
+}
+
+// Encerra uma entrada mensal de "mes" em diante.
+function encerrarRendaFixa(rendas, renda, mes) {
+  if (renda.inicio >= mes) return rendas.filter((r) => r.id !== renda.id);
+  return rendas.map((r) => {
+    if (r.id !== renda.id) return r;
+    const rec = {};
+    Object.keys(r.recebidas || {}).forEach((k) => {
+      if (k < mes) rec[k] = r.recebidas[k];
+    });
+    return { ...r, fim: mesAnterior(mes), recebidas: rec };
+  });
+}
+
+// Encerra ambas as parcelas de um salário dividido a partir da competência escolhida.
+function encerrarSalarioDividido(rendas, grupoId, compAlvo) {
+  const orig1 = buscarParcelaSalario(rendas, grupoId, 1, compAlvo);
+  const probe2 = rendas.find(
+    (r) => r.salarioGrupoId === grupoId && r.salarioParte === 2,
+  );
+  const mesPag2 =
+    probe2 && probe2.mesSeguinte ? proximoMes(compAlvo) : compAlvo;
+  const orig2 = buscarParcelaSalario(rendas, grupoId, 2, mesPag2);
+
+  let atualizadas = [...rendas];
+  if (orig1) {
+    atualizadas = encerrarRendaFixa(atualizadas, orig1, compAlvo);
+  }
+  if (orig2) {
+    atualizadas = encerrarRendaFixa(atualizadas, orig2, mesPag2);
+  }
+  return atualizadas;
+}
+
+// Junta entradas e contas em ordem de data, com saldo corrido.
+function montarFluxo(ocorrencias, contasDoMes, ordem) {
+  const eventos = [];
+  ocorrencias.forEach((o) => {
+    const vinculado = Boolean(o.renda.salarioGrupoId);
+    eventos.push({
+      key: `e_${o.key}`,
+      tipo: "entrada",
+      data: o.data,
+      descricao: o.renda.descricao,
+      competencia: o.competencia,
+      vinculado,
+      valor: Number(o.renda.valor),
+      feito: o.recebida,
+    });
+  });
+  contasDoMes.forEach((c) => {
+    eventos.push({
+      key: `c_${c.id}`,
+      tipo: "conta",
+      data: ordem === "melhorDia" ? c.melhorDia : c.vencimento,
+      descricao: c.descricao,
+      valor: -Number(c.valor),
+      feito: !!c.paga,
+    });
+  });
+  eventos.sort(
+    (a, b) =>
+      a.data.localeCompare(b.data) ||
+      (a.tipo === b.tipo ? 0 : a.tipo === "entrada" ? -1 : 1),
+  );
+
+  let saldo = 0;
+  let menorSaldo = null;
+  let primeiroNegativo = null;
+  eventos.forEach((e) => {
+    saldo = arred(saldo + e.valor);
+    e.saldo = saldo;
+    if (menorSaldo === null || saldo < menorSaldo.saldo) {
+      menorSaldo = { saldo, data: e.data };
+    }
+    if (primeiroNegativo === null && saldo < 0) {
+      primeiroNegativo = { saldo, data: e.data };
+    }
+  });
+  return { eventos, menorSaldo, primeiroNegativo, saldoFinal: saldo };
+}
+
+function normalizarRendasImportadas(lista) {
+  if (!Array.isArray(lista)) return [];
+  return lista
+    .filter(
+      (r) =>
+        r &&
+        typeof r === "object" &&
+        typeof r.descricao === "string" &&
+        r.descricao.trim() !== "" &&
+        !Number.isNaN(Number(r.valor)),
+    )
+    .map((r) => {
+      const dia = Math.floor(Number(r.dia));
+      const item = {
+        id: r.id ? String(r.id) : gerarId(),
+        descricao: r.descricao.trim(),
+        valor: Number(r.valor),
+        tipo: r.tipo === "fixa" ? "fixa" : "unica",
+        data: typeof r.data === "string" ? r.data : "",
+        dia: dia >= 1 && dia <= 31 ? dia : 1,
+        inicio: typeof r.inicio === "string" ? r.inicio : "",
+        fim: typeof r.fim === "string" && r.fim ? r.fim : null,
+        recebidas:
+          r.recebidas && typeof r.recebidas === "object" ? r.recebidas : {},
+      };
+      if (r.salarioGrupoId) {
+        item.salarioGrupoId = String(r.salarioGrupoId);
+        if (typeof r.salarioBaseNome === "string") {
+          item.salarioBaseNome = r.salarioBaseNome;
+        }
+        if (!Number.isNaN(Number(r.salarioTotal))) {
+          item.salarioTotal = Number(r.salarioTotal);
+        }
+        if (!Number.isNaN(Number(r.salarioPct))) {
+          item.salarioPct = Number(r.salarioPct);
+        }
+        if (r.salarioParte === 1 || r.salarioParte === 2) {
+          item.salarioParte = r.salarioParte;
+        }
+        if (diaValido(Number(r.dia1))) item.dia1 = Number(r.dia1);
+        if (diaValido(Number(r.dia2))) item.dia2 = Number(r.dia2);
+        item.mesSeguinte = Boolean(r.mesSeguinte);
+      }
+      return item;
+    })
+    .filter((r) =>
+      r.tipo === "fixa"
+        ? /^\d{4}-\d{2}$/.test(r.inicio)
+        : /^\d{4}-\d{2}-\d{2}$/.test(r.data),
+    );
+}
+
+function resumoImportacao(imp) {
+  const n = imp.lista.length;
+  let txt = `${n} ${n === 1 ? "conta" : "contas"}`;
+  if (imp.rendas && imp.rendas.length > 0) {
+    const m = imp.rendas.length;
+    txt += ` e ${m} ${m === 1 ? "entrada" : "entradas"}`;
+  }
+  return txt;
+}
+
+/* RENDAS: FIM */
+
 /* ============================ BARRA DE NAVEGAÇÃO (ANDROID) ============================ */
 
-// Mantém a barra do Android (voltar / início / janelas) oculta.
-// Deslizar da borda de baixo mostra a barra por alguns segundos e ela some de novo.
-// "gatilho" muda quando um modal abre/fecha, porque o Android pode reexibir a barra.
 function useBarraNavegacaoOculta(gatilho) {
   useEffect(() => {
     if (Platform.OS !== "android") return undefined;
@@ -285,19 +728,37 @@ function DateField({ label, value, onChange }) {
   );
 }
 
-function KpiCard({ rotulo, valor, estilo, corValor }) {
+function KpiCard({ rotulo, valor, estilo, corValor, compacto }) {
   const { st } = useTema();
   return (
     <View style={[st.kpi, estilo]}>
-      <Text style={st.kpiRotulo}>{rotulo}</Text>
-      <Text style={[st.kpiValor, { color: corValor }]} numberOfLines={1}>
+      <Text style={st.kpiRotulo} numberOfLines={1}>
+        {rotulo}
+      </Text>
+      <Text
+        style={[
+          st.kpiValor,
+          compacto && st.kpiValorCompacto,
+          { color: corValor },
+        ]}
+        numberOfLines={1}
+        adjustsFontSizeToFit
+      >
         {valor}
       </Text>
     </View>
   );
 }
 
-function ContaItem({ conta, editando, onEditar, onPagar, onExcluir }) {
+function ContaItem({
+  conta,
+  aberta,
+  editando,
+  onToggle,
+  onEditar,
+  onPagar,
+  onExcluir,
+}) {
   const { st } = useTema();
   const cor = COR_CAT[conta.categoria] || COR_CAT.Outros;
 
@@ -310,75 +771,289 @@ function ContaItem({ conta, editando, onEditar, onPagar, onExcluir }) {
         editando && st.itemEditando,
       ]}
     >
-      <View style={st.itemTopo}>
+      <TouchableOpacity
+        style={st.itemCabeca}
+        activeOpacity={0.7}
+        onPress={onToggle}
+        accessibilityRole="button"
+        accessibilityState={{ expanded: aberta }}
+      >
         <View style={{ flex: 1, paddingRight: 10 }}>
-          <View style={[st.pill, { backgroundColor: cor.bg }]}>
-            <Text style={[st.pillTxt, { color: cor.fg }]}>
-              {conta.categoria}
-            </Text>
-          </View>
-          <Text style={[st.itemTitulo, conta.paga && st.riscado]}>
+          <Text
+            style={[st.itemTitulo, conta.paga && st.riscado]}
+            numberOfLines={aberta ? undefined : 1}
+          >
             {conta.descricao}
           </Text>
-          {conta.tipoRecorrencia === "fixa" && (
-            <View style={[st.badge, { backgroundColor: "#e0e7ff" }]}>
-              <Text style={[st.badgeTxt, { color: "#3730a3" }]}>↻ Mensal</Text>
-            </View>
-          )}
-          {conta.tipoRecorrencia === "parcelada" && (
-            <View style={[st.badge, { backgroundColor: "#fef3c7" }]}>
-              <Text style={[st.badgeTxt, { color: "#92400e" }]}>
-                Parcela {conta.parcelaAtual}/{conta.totalParcelas}
+          <View style={st.itemSub}>
+            <View style={[st.pill, { backgroundColor: cor.bg }]}>
+              <Text style={[st.pillTxt, { color: cor.fg }]}>
+                {conta.categoria}
               </Text>
             </View>
-          )}
+            <Text style={st.itemVence}>
+              {conta.paga
+                ? "✓ Paga"
+                : `Vence ${formatarData(conta.vencimento).slice(0, 5)}`}
+            </Text>
+          </View>
         </View>
-        <Text style={[st.itemValor, conta.paga && st.itemValorPago]}>
-          {formatarMoeda(conta.valor)}
+
+        <View style={st.itemDireita}>
+          <Text style={[st.itemValor, conta.paga && st.itemValorPago]}>
+            {formatarMoeda(conta.valor)}
+          </Text>
+          <Text style={st.chevron}>{aberta ? "▲" : "▼"}</Text>
+        </View>
+      </TouchableOpacity>
+
+      {aberta && (
+        <View style={st.itemCorpo}>
+          {conta.tipoRecorrencia !== "unica" && (
+            <View style={st.badgesLinha}>
+              {conta.tipoRecorrencia === "fixa" && (
+                <View style={[st.badge, { backgroundColor: "#e0e7ff" }]}>
+                  <Text style={[st.badgeTxt, { color: "#3730a3" }]}>
+                    ↻ Mensal
+                  </Text>
+                </View>
+              )}
+              {conta.tipoRecorrencia === "parcelada" && (
+                <View style={[st.badge, { backgroundColor: "#fef3c7" }]}>
+                  <Text style={[st.badgeTxt, { color: "#92400e" }]}>
+                    Parcela {conta.parcelaAtual}/{conta.totalParcelas}
+                  </Text>
+                </View>
+              )}
+            </View>
+          )}
+
+          <View style={st.datas}>
+            <View style={{ flex: 1 }}>
+              <Text style={st.dataRotulo}>Melhor dia</Text>
+              <Text style={st.dataValor}>{formatarData(conta.melhorDia)}</Text>
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={st.dataRotulo}>Vencimento</Text>
+              <Text style={st.dataValor}>{formatarData(conta.vencimento)}</Text>
+            </View>
+          </View>
+
+          <View style={st.acoes}>
+            <TouchableOpacity
+              style={[st.btnAcao, st.btnEditar]}
+              onPress={onEditar}
+            >
+              <Text style={[st.btnAcaoTxt, st.btnEditarTxt]}>Editar</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[
+                st.btnAcao,
+                { flex: 1 },
+                conta.paga ? st.btnReabrir : st.btnPagar,
+              ]}
+              onPress={onPagar}
+            >
+              <Text
+                style={[
+                  st.btnAcaoTxt,
+                  conta.paga ? st.btnReabrirTxt : st.btnPagarTxt,
+                ]}
+              >
+                {conta.paga ? "Reabrir" : "✓ Pagar"}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[st.btnAcao, st.btnExcluir]}
+              onPress={onExcluir}
+            >
+              <Text style={[st.btnAcaoTxt, st.btnExcluirTxt]}>Excluir</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+    </View>
+  );
+}
+
+function RendaItem({
+  ocorrencia,
+  aberta,
+  onToggle,
+  onEditar,
+  onReceber,
+  onExcluir,
+}) {
+  const { st } = useTema();
+  const { renda, data, competencia, recebida } = ocorrencia;
+  const fixa = renda.tipo === "fixa";
+  const vinculado = Boolean(renda.salarioGrupoId);
+
+  const outroMes = vinculado
+    ? renda.salarioParte === 1
+      ? renda.mesSeguinte
+        ? proximoMes(competencia)
+        : competencia
+      : competencia
+    : null;
+  const outroDia = vinculado
+    ? renda.salarioParte === 1
+      ? renda.dia2
+      : renda.dia1
+    : null;
+  const outroValor =
+    vinculado && renda.salarioTotal
+      ? arred(renda.salarioTotal - Number(renda.valor))
+      : null;
+
+  return (
+    <View
+      style={[
+        st.item,
+        { borderLeftColor: recebida ? "#059669" : "#f59e0b" },
+        recebida && st.itemPaga,
+      ]}
+    >
+      <TouchableOpacity
+        style={st.itemCabeca}
+        activeOpacity={0.7}
+        onPress={onToggle}
+        accessibilityRole="button"
+        accessibilityState={{ expanded: aberta }}
+      >
+        <View style={{ flex: 1, paddingRight: 10 }}>
+          <Text style={st.itemTitulo} numberOfLines={aberta ? undefined : 1}>
+            {renda.descricao}
+          </Text>
+          <View style={[st.itemSub, { flexWrap: "wrap" }]}>
+            <Text style={st.itemVence}>
+              {recebida
+                ? `✓ Recebida em ${formatarData(data).slice(0, 5)}`
+                : `Recebe em ${formatarData(data).slice(0, 5)}`}
+            </Text>
+            {vinculado && (
+              <View style={[st.pill, { backgroundColor: "#e0e7ff" }]}>
+                <Text style={[st.pillTxt, { color: "#3730a3" }]}>
+                  Ref. {formatarMesCurto(competencia)}
+                </Text>
+              </View>
+            )}
+            {fixa && !vinculado && <Text style={st.itemVence}>· ↻ Mensal</Text>}
+          </View>
+        </View>
+
+        <View style={st.itemDireita}>
+          <Text style={[st.itemValor, st.itemValorEntrada]}>
+            + {formatarMoeda(renda.valor)}
+          </Text>
+          <Text style={st.chevron}>{aberta ? "▲" : "▼"}</Text>
+        </View>
+      </TouchableOpacity>
+
+      {aberta && (
+        <View style={st.itemCorpo}>
+          <View style={st.datas}>
+            <View style={{ flex: 1 }}>
+              <Text style={st.dataRotulo}>Data de recebimento</Text>
+              <Text style={st.dataValor}>{formatarData(data)}</Text>
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={st.dataRotulo}>
+                {vinculado ? "Salário referente a" : "Tipo"}
+              </Text>
+              <Text style={st.dataValor}>
+                {vinculado
+                  ? formatarMesAno(competencia)
+                  : fixa
+                    ? `Mensal (dia ${renda.dia})`
+                    : "Única"}
+              </Text>
+            </View>
+          </View>
+
+          {vinculado && outroValor !== null && (
+            <Text style={st.dica}>
+              Parte {renda.salarioParte} de 2 ({pctTexto(renda.salarioPct)}% de{" "}
+              {formatarMoeda(renda.salarioTotal)}) ·{" "}
+              {renda.salarioParte === 1 ? "2ª parcela" : "1ª parcela"}:{" "}
+              {formatarMoeda(outroValor)} em{" "}
+              {formatarData(dataNoMes(outroMes, outroDia))}.
+            </Text>
+          )}
+
+          <View style={st.acoes}>
+            <TouchableOpacity
+              style={[st.btnAcao, st.btnEditar]}
+              onPress={onEditar}
+            >
+              <Text style={[st.btnAcaoTxt, st.btnEditarTxt]}>Editar</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[
+                st.btnAcao,
+                { flex: 1 },
+                recebida ? st.btnReabrir : st.btnPagar,
+              ]}
+              onPress={onReceber}
+            >
+              <Text
+                style={[
+                  st.btnAcaoTxt,
+                  recebida ? st.btnReabrirTxt : st.btnPagarTxt,
+                ]}
+              >
+                {recebida ? "Desfazer" : "✓ Já recebi"}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[st.btnAcao, st.btnExcluir]}
+              onPress={onExcluir}
+            >
+              <Text style={[st.btnAcaoTxt, st.btnExcluirTxt]}>Excluir</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+    </View>
+  );
+}
+
+function FluxoItem({ evento }) {
+  const { st } = useTema();
+  const entrada = evento.tipo === "entrada";
+
+  return (
+    <View style={[st.fluxoLinha, evento.feito && st.itemPaga]}>
+      <View style={st.fluxoData}>
+        <Text style={st.fluxoDataTxt}>
+          {formatarData(evento.data).slice(0, 5)}
         </Text>
       </View>
-
-      <View style={st.datas}>
-        <View style={{ flex: 1 }}>
-          <Text style={st.dataRotulo}>Melhor dia</Text>
-          <Text style={st.dataValor}>{formatarData(conta.melhorDia)}</Text>
-        </View>
-        <View style={{ flex: 1 }}>
-          <Text style={st.dataRotulo}>Vencimento</Text>
-          <Text style={st.dataValor}>{formatarData(conta.vencimento)}</Text>
-        </View>
+      <View style={{ flex: 1 }}>
+        <Text style={st.fluxoDesc} numberOfLines={1}>
+          {evento.descricao}
+        </Text>
+        <Text style={st.fluxoTipo}>
+          {entrada
+            ? `${evento.feito ? "Entrada · recebida" : "Entrada"}${
+                evento.vinculado
+                  ? ` · ref. ${formatarMesCurto(evento.competencia)}`
+                  : ""
+              }`
+            : evento.feito
+              ? "Conta · paga"
+              : "Conta"}
+        </Text>
       </View>
-
-      <View style={st.acoes}>
-        <TouchableOpacity
-          style={[st.btnAcao, st.btnEditar]}
-          onPress={onEditar}
+      <View style={{ alignItems: "flex-end" }}>
+        <Text
+          style={[st.fluxoValor, entrada ? st.fluxoSaldoPos : st.fluxoSaida]}
         >
-          <Text style={[st.btnAcaoTxt, st.btnEditarTxt]}>Editar</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[
-            st.btnAcao,
-            { flex: 1 },
-            conta.paga ? st.btnReabrir : st.btnPagar,
-          ]}
-          onPress={onPagar}
-        >
-          <Text
-            style={[
-              st.btnAcaoTxt,
-              conta.paga ? st.btnReabrirTxt : st.btnPagarTxt,
-            ]}
-          >
-            {conta.paga ? "Reabrir" : "✓ Pagar"}
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[st.btnAcao, st.btnExcluir]}
-          onPress={onExcluir}
-        >
-          <Text style={[st.btnAcaoTxt, st.btnExcluirTxt]}>Excluir</Text>
-        </TouchableOpacity>
+          {entrada ? "+" : "−"} {formatarMoeda(Math.abs(evento.valor))}
+        </Text>
+        <Text style={[st.fluxoSaldo, evento.saldo < 0 && st.fluxoSaldoNeg]}>
+          Saldo {formatarMoeda(evento.saldo)}
+        </Text>
       </View>
     </View>
   );
@@ -393,6 +1068,14 @@ function MinhasContas() {
   const [ordem, setOrdem] = useState("vencimento");
   const [filtro, setFiltro] = useState("todas");
   const [mes, setMes] = useState(obterMesAtual());
+  const [abertos, setAbertos] = useState({});
+  const [aba, setAba] = useState("contas");
+
+  const [rendas, setRendas] = useState([]);
+  const [formRendaAberto, setFormRendaAberto] = useState(false);
+  // null | { id, grupoId?, compAlvo? }
+  const [rendaEdicao, setRendaEdicao] = useState(null);
+  const [fr, setFr] = useState(formRendaVazio());
 
   const [formAberto, setFormAberto] = useState(false);
   const [edicaoId, setEdicaoId] = useState(null);
@@ -406,7 +1089,7 @@ function MinhasContas() {
   const [aviso, setAviso] = useState("");
   const avisoTimer = useRef(null);
 
-  useBarraNavegacaoOculta(`${formAberto}-${painel}`);
+  useBarraNavegacaoOculta(`${formAberto}-${formRendaAberto}-${painel}`);
 
   /* ---------- persistência ---------- */
   useEffect(() => {
@@ -414,6 +1097,12 @@ function MinhasContas() {
       try {
         const salvo = await AsyncStorage.getItem(STORAGE_KEY);
         if (salvo) setContas(JSON.parse(salvo));
+      } catch (e) {}
+      try {
+        const salvasRendas = await AsyncStorage.getItem(RENDAS_STORAGE_KEY);
+        if (salvasRendas) setRendas(JSON.parse(salvasRendas));
+      } catch (e) {}
+      try {
         const o = await AsyncStorage.getItem(SORT_STORAGE_KEY);
         if (o) setOrdem(o);
       } catch (e) {}
@@ -432,6 +1121,14 @@ function MinhasContas() {
       AsyncStorage.setItem(SORT_STORAGE_KEY, ordem).catch(() => {});
     }
   }, [ordem, carregado]);
+
+  useEffect(() => {
+    if (carregado) {
+      AsyncStorage.setItem(RENDAS_STORAGE_KEY, JSON.stringify(rendas)).catch(
+        () => {},
+      );
+    }
+  }, [rendas, carregado]);
 
   function mostrarAviso(mensagem) {
     setAviso(mensagem);
@@ -483,6 +1180,28 @@ function MinhasContas() {
     [contasDoMes, filtro],
   );
 
+  const ocorrencias = useMemo(
+    () => ocorrenciasRendas(rendas, mes),
+    [rendas, mes],
+  );
+
+  const { entradasTotal, recebidoTotal } = useMemo(() => {
+    let total = 0;
+    let recebido = 0;
+    ocorrencias.forEach((o) => {
+      total += Number(o.renda.valor);
+      if (o.recebida) recebido += Number(o.renda.valor);
+    });
+    return { entradasTotal: arred(total), recebidoTotal: arred(recebido) };
+  }, [ocorrencias]);
+
+  const saldoPrevisto = arred(entradasTotal - totalGeral);
+
+  const fluxo = useMemo(
+    () => montarFluxo(ocorrencias, contasDoMes, ordem),
+    [ocorrencias, contasDoMes, ordem],
+  );
+
   const ehMesAtual = mes === obterMesAtual();
 
   function alterarMes(delta) {
@@ -491,7 +1210,40 @@ function MinhasContas() {
     setMes(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`);
   }
 
-  /* ---------- formulário ---------- */
+  /* ---------- abas expansíveis ---------- */
+  function animar() {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+  }
+
+  function alternarAberta(id) {
+    animar();
+    setAbertos((anterior) => ({ ...anterior, [id]: !anterior[id] }));
+  }
+
+  const idsAba =
+    aba === "contas"
+      ? exibidas.map((c) => c.id)
+      : aba === "entradas"
+        ? ocorrencias.map((o) => o.key)
+        : [];
+  const todasAbertas = idsAba.length > 0 && idsAba.every((id) => abertos[id]);
+
+  function alternarTodas() {
+    animar();
+    const novo = { ...abertos };
+    idsAba.forEach((id) => {
+      if (todasAbertas) delete novo[id];
+      else novo[id] = true;
+    });
+    setAbertos(novo);
+  }
+
+  function mudarAba(chave) {
+    animar();
+    setAba(chave);
+  }
+
+  /* ---------- formulário de contas ---------- */
   function setCampo(campo, valor) {
     setF((anterior) => ({ ...anterior, [campo]: valor }));
   }
@@ -546,7 +1298,6 @@ function MinhasContas() {
 
     const { categoria, vencimento, melhorDia } = f;
 
-    /* ----- edição ----- */
     if (edicaoId !== null) {
       const original = contas.find((c) => c.id === edicaoId);
       if (!original) {
@@ -598,7 +1349,6 @@ function MinhasContas() {
       return;
     }
 
-    /* ----- criação ----- */
     const tipo = f.recorrente ? f.tipoRec : "unica";
     const novas = [...contas];
 
@@ -665,6 +1415,333 @@ function MinhasContas() {
     fecharForm();
   }
 
+  /* ---------- entradas (salário e outras rendas) ---------- */
+  function setCampoR(campo, valor) {
+    setFr((anterior) => {
+      const proximo = { ...anterior, [campo]: valor };
+      if ((campo === "dia1" || campo === "dia2") && !anterior.mesSeguinteManual) {
+        const d1 = parseInt(proximo.dia1, 10);
+        const d2 = parseInt(proximo.dia2, 10);
+        if (diaValido(d1) && diaValido(d2)) {
+          proximo.mesSeguinte = d2 < d1;
+        }
+      }
+      return proximo;
+    });
+  }
+
+  function alternarMesSeguinte(v) {
+    setFr((a) => ({ ...a, mesSeguinte: v, mesSeguinteManual: true }));
+  }
+
+  function alternarFixaRenda(v) {
+    setFr((a) => ({
+      ...a,
+      fixa: v,
+      dia:
+        v && !a.dia && a.data
+          ? String(parseInt(a.data.slice(8, 10), 10))
+          : a.dia,
+    }));
+  }
+
+  function abrirNovaRenda() {
+    setRendaEdicao(null);
+    setFr(formRendaVazio());
+    setFormRendaAberto(true);
+  }
+
+  function iniciarEdicaoRenda(oc) {
+    const r = oc.renda;
+    if (r.salarioGrupoId) {
+      const compAlvo = oc.competencia || mes;
+      const p1 = buscarParcelaSalario(rendas, r.salarioGrupoId, 1, compAlvo);
+      const mesPag2 = r.mesSeguinte ? proximoMes(compAlvo) : compAlvo;
+      const p2 = buscarParcelaSalario(rendas, r.salarioGrupoId, 2, mesPag2);
+
+      const total =
+        r.salarioTotal ||
+        arred((p1 ? Number(p1.valor) : 0) + (p2 ? Number(p2.valor) : 0));
+      const pct =
+        p1 && p1.salarioPct
+          ? p1.salarioPct
+          : total > 0 && p1
+            ? arred((Number(p1.valor) / total) * 100)
+            : 40;
+
+      setRendaEdicao({
+        id: r.id,
+        grupoId: r.salarioGrupoId,
+        compAlvo,
+      });
+      setFr({
+        ...formRendaVazio(),
+        modo: "dividido",
+        descricao: r.salarioBaseNome || r.descricao.replace(/\s*\([^)]*\)$/, ""),
+        total: String(total).replace(".", ","),
+        pct: String(pct).replace(".", ","),
+        dia1: String(p1 ? p1.dia : r.dia1 || 20),
+        dia2: String(p2 ? p2.dia : r.dia2 || 5),
+        mesSeguinte: Boolean(r.mesSeguinte),
+        mesSeguinteManual: true,
+      });
+      setFormRendaAberto(true);
+      return;
+    }
+
+    setRendaEdicao({ id: r.id });
+    setFr({
+      ...formRendaVazio(),
+      modo: "simples",
+      descricao: r.descricao,
+      valor: String(r.valor).replace(".", ","),
+      data: oc.data,
+      fixa: r.tipo === "fixa",
+      dia: String(
+        r.tipo === "fixa" ? r.dia : parseInt(oc.data.slice(8, 10), 10),
+      ),
+    });
+    setFormRendaAberto(true);
+  }
+
+  function fecharFormRenda() {
+    setFormRendaAberto(false);
+    setRendaEdicao(null);
+    setFr(formRendaVazio());
+  }
+
+  function salvarRenda() {
+    const descricao = fr.descricao.trim();
+    const editandoDividido = Boolean(rendaEdicao && rendaEdicao.grupoId);
+
+    /* ----- salário dividido em duas parcelas (criação ou edição) ----- */
+    if ((!rendaEdicao && fr.modo === "dividido") || editandoDividido) {
+      const div = calcularDivisao(fr);
+      const d1 = parseInt(fr.dia1, 10);
+      const d2 = parseInt(fr.dia2, 10);
+      if (!descricao || !div || !diaValido(d1) || !diaValido(d2)) {
+        Alert.alert(
+          "Campos obrigatórios",
+          "Preencha a descrição, o salário total, a porcentagem da 1ª parcela (entre 0 e 100) e os dois dias de recebimento (1 a 31).",
+        );
+        return;
+      }
+
+      if (editandoDividido) {
+        const compAlvo = rendaEdicao.compAlvo || mes;
+        const mesPag2 = fr.mesSeguinte ? proximoMes(compAlvo) : compAlvo;
+        setRendas((anterior) =>
+          editarSalarioDividido(anterior, rendaEdicao.grupoId, compAlvo, {
+            descricao,
+            total: fr.total,
+            pct: fr.pct,
+            dia1: d1,
+            dia2: d2,
+            mesSeguinte: fr.mesSeguinte,
+          }),
+        );
+        fecharFormRenda();
+        mostrarAviso(
+          `Salário atualizado a partir de ${formatarMesAno(
+            compAlvo,
+          )}: ${formatarMoeda(div.v1)} em ${formatarData(
+            dataNoMes(compAlvo, d1),
+          )} e ${formatarMoeda(div.v2)} em ${formatarData(
+            dataNoMes(mesPag2, d2),
+          )}.`,
+        );
+        return;
+      }
+
+      const mesPag2 = fr.mesSeguinte ? proximoMes(mes) : mes;
+      const novasParcelas = criarParSalarioDividido({
+        descricao,
+        total: fr.total,
+        pct: fr.pct,
+        dia1: d1,
+        dia2: d2,
+        mesSeguinte: fr.mesSeguinte,
+        competenciaInicio: mes,
+        incluirMesAnterior: fr.mesSeguinte && fr.incluirMesAnterior,
+      });
+
+      setRendas((anterior) => [...anterior, ...novasParcelas]);
+      fecharFormRenda();
+      mostrarAviso(
+        `Salário de ${formatarMesAno(mes)} cadastrado: ${formatarMoeda(
+          div.v1,
+        )} em ${formatarData(dataNoMes(mes, d1))} e ${formatarMoeda(
+          div.v2,
+        )} em ${formatarData(dataNoMes(mesPag2, d2))}.`,
+      );
+      return;
+    }
+
+    /* ----- entrada simples (única ou mensal) ----- */
+    const valor = parseFloat(String(fr.valor).replace(",", "."));
+    const dia = parseInt(fr.dia, 10);
+    const original = rendaEdicao
+      ? rendas.find((r) => r.id === rendaEdicao.id)
+      : null;
+
+    if (rendaEdicao && !original) {
+      fecharFormRenda();
+      return;
+    }
+
+    const fixa = fr.fixa;
+    if (!descricao || !(valor > 0) || (fixa ? !diaValido(dia) : !fr.data)) {
+      Alert.alert(
+        "Campos obrigatórios",
+        fixa
+          ? "Preencha a descrição, um valor maior que zero e o dia do mês (1 a 31)."
+          : "Preencha a descrição, um valor maior que zero e a data de recebimento.",
+      );
+      return;
+    }
+
+    if (!original) {
+      const nova = fixa
+        ? novaRendaFixa(descricao, valor, dia, mes)
+        : {
+            id: gerarId(),
+            descricao,
+            valor,
+            tipo: "unica",
+            data: fr.data,
+            dia: 1,
+            inicio: "",
+            fim: null,
+            recebidas: {},
+          };
+      setRendas((anterior) => [...anterior, nova]);
+      if (!fixa) setMes(fr.data.slice(0, 7));
+      fecharFormRenda();
+      mostrarAviso(
+        fixa
+          ? `Entrada mensal "${descricao}" adicionada (todo dia ${dia}, a partir de ${formatarMesAno(
+              mes,
+            )}).`
+          : `Entrada "${descricao}" adicionada.`,
+      );
+      return;
+    }
+
+    if (original.tipo === "fixa") {
+      setRendas(
+        editarRendaFixa(rendas, original, mes, { descricao, valor, dia }),
+      );
+    } else if (fixa) {
+      setRendas(
+        rendas.map((r) =>
+          r.id === original.id
+            ? {
+                ...r,
+                descricao,
+                valor,
+                tipo: "fixa",
+                dia,
+                inicio: original.data.slice(0, 7),
+                fim: null,
+                data: "",
+              }
+            : r,
+        ),
+      );
+    } else {
+      const mudouMes = fr.data.slice(0, 7) !== original.data.slice(0, 7);
+      setRendas(
+        rendas.map((r) =>
+          r.id === original.id
+            ? {
+                ...r,
+                descricao,
+                valor,
+                data: fr.data,
+                recebidas: mudouMes ? {} : r.recebidas,
+              }
+            : r,
+        ),
+      );
+      if (mudouMes) setMes(fr.data.slice(0, 7));
+    }
+    fecharFormRenda();
+    mostrarAviso(`Entrada "${descricao}" atualizada.`);
+  }
+
+  function alternarRecebida(oc) {
+    setRendas((anterior) =>
+      anterior.map((r) => {
+        if (r.id !== oc.renda.id) return r;
+        const rec = { ...(r.recebidas || {}) };
+        rec[mes] = !rec[mes];
+        return { ...r, recebidas: rec };
+      }),
+    );
+  }
+
+  function excluirRenda(oc) {
+    const r = oc.renda;
+    if (r.salarioGrupoId) {
+      const compAlvo = oc.competencia || mes;
+      const nome = r.salarioBaseNome || r.descricao;
+      const d1 = r.dia1 || r.dia;
+      const d2 = r.dia2 || r.dia;
+      const mesPag2 = r.mesSeguinte ? proximoMes(compAlvo) : compAlvo;
+      Alert.alert(
+        "Excluir salário dividido",
+        `Excluir "${nome}" a partir da competência de ${formatarMesAno(
+          compAlvo,
+        )}? Isso encerra a 1ª parcela em ${formatarData(
+          dataNoMes(compAlvo, d1),
+        )} e a 2ª parcela em ${formatarData(
+          dataNoMes(mesPag2, d2),
+        )} em diante. Parcelas de competências anteriores são mantidas.`,
+        [
+          { text: "Cancelar", style: "cancel" },
+          {
+            text: "Excluir",
+            style: "destructive",
+            onPress: () => {
+              if (rendaEdicao && rendaEdicao.grupoId === r.salarioGrupoId) {
+                fecharFormRenda();
+              }
+              setRendas((anterior) =>
+                encerrarSalarioDividido(anterior, r.salarioGrupoId, compAlvo),
+              );
+            },
+          },
+        ],
+      );
+      return;
+    }
+
+    const fixa = r.tipo === "fixa";
+    Alert.alert(
+      "Excluir entrada",
+      fixa
+        ? `Excluir "${r.descricao}" de ${formatarMesAno(
+            mes,
+          )} em diante? Os meses anteriores continuam como estão.`
+        : `Excluir "${r.descricao}"?`,
+      [
+        { text: "Cancelar", style: "cancel" },
+        {
+          text: "Excluir",
+          style: "destructive",
+          onPress: () => {
+            if (rendaEdicao && rendaEdicao.id === r.id) fecharFormRenda();
+            setRendas((anterior) =>
+              fixa
+                ? encerrarRendaFixa(anterior, r, mes)
+                : anterior.filter((x) => x.id !== r.id),
+            );
+          },
+        },
+      ],
+    );
+  }
+
   /* ---------- ações da lista ---------- */
   function alternarStatus(id) {
     const alvo = contas.find((c) => c.id === id);
@@ -725,10 +1802,11 @@ function MinhasContas() {
     return JSON.stringify(
       {
         app: "Minhas Contas",
-        versao: 1,
+        versao: 3,
         exportadoEm: new Date().toISOString(),
         criterioOrdenacao: ordem,
         contas,
+        rendas,
       },
       null,
       2,
@@ -736,8 +1814,11 @@ function MinhasContas() {
   }
 
   async function compartilharBackup() {
-    if (contas.length === 0) {
-      Alert.alert("Sem contas", "Cadastre pelo menos uma conta antes.");
+    if (contas.length === 0 && rendas.length === 0) {
+      Alert.alert(
+        "Sem dados",
+        "Cadastre pelo menos uma conta ou entrada antes.",
+      );
       return;
     }
     try {
@@ -749,8 +1830,11 @@ function MinhasContas() {
   }
 
   async function copiarBackup() {
-    if (contas.length === 0) {
-      Alert.alert("Sem contas", "Cadastre pelo menos uma conta antes.");
+    if (contas.length === 0 && rendas.length === 0) {
+      Alert.alert(
+        "Sem dados",
+        "Cadastre pelo menos uma conta ou entrada antes.",
+      );
       return;
     }
     await Clipboard.setStringAsync(gerarBackupJson());
@@ -765,7 +1849,9 @@ function MinhasContas() {
         ? json
         : json && Array.isArray(json.contas)
           ? json.contas
-          : null;
+          : json && Array.isArray(json.rendas)
+            ? []
+            : null;
 
       if (!listaBruta) {
         Alert.alert(
@@ -777,14 +1863,23 @@ function MinhasContas() {
       }
 
       const validas = normalizarContasImportadas(listaBruta);
-      if (validas.length === 0) {
-        Alert.alert("Backup vazio", "Nenhuma conta válida neste backup.");
+      const rendasImp =
+        !Array.isArray(json) && Array.isArray(json.rendas)
+          ? normalizarRendasImportadas(json.rendas)
+          : null;
+
+      if (validas.length === 0 && (!rendasImp || rendasImp.length === 0)) {
+        Alert.alert(
+          "Backup vazio",
+          "Nenhuma conta ou entrada válida neste backup.",
+        );
         setPainel(null);
         return;
       }
 
       setImportacao({
         lista: validas,
+        rendas: rendasImp,
         data: !Array.isArray(json) ? json.exportadoEm : null,
       });
       setPainel("importar");
@@ -824,6 +1919,7 @@ function MinhasContas() {
 
   function mesclarImportacao() {
     if (!importacao) return;
+
     const ids = new Set(contas.map((c) => c.id));
     const novas = [...contas];
     let adicionadas = 0;
@@ -835,25 +1931,44 @@ function MinhasContas() {
       }
     });
     setContas(novas);
+
+    let rendasAdicionadas = 0;
+    if (importacao.rendas) {
+      const idsR = new Set(rendas.map((r) => r.id));
+      const novasR = [...rendas];
+      importacao.rendas.forEach((r) => {
+        if (!idsR.has(r.id)) {
+          novasR.push(r);
+          idsR.add(r.id);
+          rendasAdicionadas++;
+        }
+      });
+      setRendas(novasR);
+    }
+
     setImportacao(null);
     setPainel(null);
+
+    const total = adicionadas + rendasAdicionadas;
     mostrarAviso(
-      adicionadas > 0
+      total > 0
         ? `${adicionadas} ${
-            adicionadas === 1 ? "nova conta importada" : "novas contas importadas"
-          } com sucesso!`
-        : "Todas as contas deste backup já estavam cadastradas.",
+            adicionadas === 1 ? "conta nova" : "contas novas"
+          } e ${rendasAdicionadas} ${
+            rendasAdicionadas === 1 ? "entrada nova" : "entradas novas"
+          } importadas com sucesso!`
+        : "Tudo neste backup já estava cadastrado.",
     );
   }
 
   function substituirImportacao() {
     if (!importacao) return;
     if (edicaoId) fecharForm();
+    if (rendaEdicao) fecharFormRenda();
     setContas([...importacao.lista]);
+    if (importacao.rendas) setRendas([...importacao.rendas]);
     mostrarAviso(
-      `Backup restaurado! ${importacao.lista.length} ${
-        importacao.lista.length === 1 ? "conta carregada" : "contas carregadas"
-      }.`,
+      `Backup restaurado! ${resumoImportacao(importacao)} carregadas.`,
     );
     setImportacao(null);
     setPainel(null);
@@ -929,88 +2044,247 @@ function MinhasContas() {
       {/* KPIs */}
       <View style={st.kpiGrid}>
         <KpiCard
-          rotulo="A pagar no mês"
-          valor={formatarMoeda(totalPendente)}
-          estilo={{
-            backgroundColor: cores.kpiPendBg,
-            borderColor: cores.kpiPendBorda,
-          }}
-          corValor={cores.kpiPendValor}
+          rotulo="Saldo previsto do mês"
+          valor={formatarMoeda(saldoPrevisto)}
+          estilo={
+            saldoPrevisto < 0
+              ? {
+                  backgroundColor: cores.btnExcluirBg,
+                  borderColor: "rgba(225,29,72,0.35)",
+                }
+              : {
+                  backgroundColor: cores.kpiPagoBg,
+                  borderColor: cores.kpiPagoBorda,
+                }
+          }
+          corValor={saldoPrevisto < 0 ? cores.btnExcluirTxt : cores.kpiPagoValor}
         />
-        <KpiCard
-          rotulo="Total pago"
-          valor={formatarMoeda(totalPago)}
-          estilo={{
-            backgroundColor: cores.kpiPagoBg,
-            borderColor: cores.kpiPagoBorda,
-          }}
-          corValor={cores.kpiPagoValor}
-        />
-        <KpiCard
-          rotulo="Total geral do mês"
-          valor={formatarMoeda(totalGeral)}
-          estilo={{
-            backgroundColor: cores.kpiTotalBg,
-            borderColor: cores.kpiTotalBorda,
-          }}
-          corValor={cores.kpiTotalValor}
-        />
+        <View style={st.kpiLinha}>
+          <KpiCard
+            compacto
+            rotulo="Entradas no mês"
+            valor={formatarMoeda(entradasTotal)}
+            estilo={{
+              flex: 1,
+              backgroundColor: cores.kpiPagoBg,
+              borderColor: cores.kpiPagoBorda,
+            }}
+            corValor={cores.kpiPagoValor}
+          />
+          <KpiCard
+            compacto
+            rotulo="Contas do mês"
+            valor={formatarMoeda(totalGeral)}
+            estilo={{
+              flex: 1,
+              backgroundColor: cores.kpiPendBg,
+              borderColor: cores.kpiPendBorda,
+            }}
+            corValor={cores.kpiPendValor}
+          />
+        </View>
+        <View style={st.kpiLinha}>
+          <KpiCard
+            compacto
+            rotulo="A pagar"
+            valor={formatarMoeda(totalPendente)}
+            estilo={{
+              flex: 1,
+              backgroundColor: cores.kpiTotalBg,
+              borderColor: cores.kpiTotalBorda,
+            }}
+            corValor={cores.kpiTotalValor}
+          />
+          <KpiCard
+            compacto
+            rotulo="Já pago"
+            valor={formatarMoeda(totalPago)}
+            estilo={{
+              flex: 1,
+              backgroundColor: cores.kpiTotalBg,
+              borderColor: cores.kpiTotalBorda,
+            }}
+            corValor={cores.kpiTotalValor}
+          />
+        </View>
       </View>
 
-      {/* FILTROS / ORDENAÇÃO */}
-      <View style={st.listaTopo}>
-        <Text style={st.contador}>
-          {contasDoMes.length} {contasDoMes.length === 1 ? "conta" : "contas"}{" "}
-          neste mês
-        </Text>
+      {/* ABAS PRINCIPAIS */}
+      <View style={st.abasBarra}>
+        {[
+          ["contas", "Contas"],
+          ["entradas", "Entradas"],
+          ["fluxo", "Fluxo"],
+        ].map(([chave, rotulo]) => (
+          <TouchableOpacity
+            key={chave}
+            style={[st.abaBtn, aba === chave && st.abaBtnAtivo]}
+            onPress={() => mudarAba(chave)}
+          >
+            <Text style={[st.abaTxt, aba === chave && st.abaTxtAtivo]}>
+              {rotulo}
+            </Text>
+          </TouchableOpacity>
+        ))}
+      </View>
 
-        <View style={st.segmento}>
-          {[
-            ["todas", "Todas"],
-            ["pendentes", "Pendentes"],
-            ["pagas", "Pagas"],
-          ].map(([chave, rotulo]) => (
-            <TouchableOpacity
-              key={chave}
-              style={[st.segBtn, filtro === chave && st.segBtnAtivo]}
-              onPress={() => setFiltro(chave)}
-            >
-              <Text style={[st.segTxt, filtro === chave && st.segTxtAtivo]}>
-                {rotulo}
-              </Text>
-            </TouchableOpacity>
-          ))}
+      {aba === "contas" && (
+        <View style={st.listaTopo}>
+          <View style={st.contadorLinha}>
+            <Text style={st.contador}>
+              {contasDoMes.length}{" "}
+              {contasDoMes.length === 1 ? "conta" : "contas"} neste mês
+            </Text>
+            {exibidas.length > 0 && (
+              <TouchableOpacity style={st.btnTodas} onPress={alternarTodas}>
+                <Text style={st.btnTodasTxt}>
+                  {todasAbertas ? "▲ Recolher tudo" : "▼ Expandir tudo"}
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+
+          <View style={st.segmento}>
+            {[
+              ["todas", "Todas"],
+              ["pendentes", "Pendentes"],
+              ["pagas", "Pagas"],
+            ].map(([chave, rotulo]) => (
+              <TouchableOpacity
+                key={chave}
+                style={[st.segBtn, filtro === chave && st.segBtnAtivo]}
+                onPress={() => setFiltro(chave)}
+              >
+                <Text style={[st.segTxt, filtro === chave && st.segTxtAtivo]}>
+                  {rotulo}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+
+          <View style={st.ordemRow}>
+            <Text style={st.ordemLabel}>Organizar:</Text>
+            {[
+              ["vencimento", "Vencimento"],
+              ["melhorDia", "Melhor dia"],
+            ].map(([chave, rotulo]) => (
+              <TouchableOpacity
+                key={chave}
+                style={[st.ordemChip, ordem === chave && st.ordemChipAtivo]}
+                onPress={() => setOrdem(chave)}
+              >
+                <Text
+                  style={[st.ordemChipTxt, ordem === chave && { color: "#fff" }]}
+                >
+                  {rotulo}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
         </View>
+      )}
 
-        <View style={st.ordemRow}>
-          <Text style={st.ordemLabel}>Organizar:</Text>
-          {[
-            ["vencimento", "Vencimento"],
-            ["melhorDia", "Melhor dia"],
-          ].map(([chave, rotulo]) => (
-            <TouchableOpacity
-              key={chave}
-              style={[st.ordemChip, ordem === chave && st.ordemChipAtivo]}
-              onPress={() => setOrdem(chave)}
+      {aba === "entradas" && (
+        <View style={st.listaTopo}>
+          <View style={st.contadorLinha}>
+            <Text style={st.contador}>
+              Recebido {formatarMoeda(recebidoTotal)} de{" "}
+              {formatarMoeda(entradasTotal)}
+            </Text>
+            {ocorrencias.length > 0 && (
+              <TouchableOpacity style={st.btnTodas} onPress={alternarTodas}>
+                <Text style={st.btnTodasTxt}>
+                  {todasAbertas ? "▲ Recolher tudo" : "▼ Expandir tudo"}
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      )}
+
+      {aba === "fluxo" && (
+        <View style={st.listaTopo}>
+          <Text style={st.contador}>Fluxo de caixa do mês</Text>
+
+          {fluxo.eventos.length > 0 && (
+            <View
+              style={[
+                st.fluxoResumo,
+                fluxo.primeiroNegativo ? st.fluxoResumoNeg : st.fluxoResumoOk,
+              ]}
             >
               <Text
-                style={[st.ordemChipTxt, ordem === chave && { color: "#fff" }]}
+                style={[
+                  st.fluxoResumoTxt,
+                  fluxo.primeiroNegativo ? st.fluxoSaldoNeg : st.fluxoSaldoPos,
+                ]}
               >
-                {rotulo}
+                {fluxo.primeiroNegativo
+                  ? `⚠ O saldo fica negativo a partir de ${formatarData(
+                      fluxo.primeiroNegativo.data,
+                    ).slice(0, 5)}. Menor saldo: ${formatarMoeda(
+                      fluxo.menorSaldo.saldo,
+                    )} (em ${formatarData(fluxo.menorSaldo.data).slice(0, 5)}).`
+                  : `✓ O saldo nunca fica negativo neste mês. Sobra no fim: ${formatarMoeda(
+                      fluxo.saldoFinal,
+                    )}.`}
               </Text>
-            </TouchableOpacity>
-          ))}
+            </View>
+          )}
+
+          <View style={st.ordemRow}>
+            <Text style={st.ordemLabel}>Data das contas:</Text>
+            {[
+              ["vencimento", "Vencimento"],
+              ["melhorDia", "Melhor dia"],
+            ].map(([chave, rotulo]) => (
+              <TouchableOpacity
+                key={chave}
+                style={[st.ordemChip, ordem === chave && st.ordemChipAtivo]}
+                onPress={() => setOrdem(chave)}
+              >
+                <Text
+                  style={[st.ordemChipTxt, ordem === chave && { color: "#fff" }]}
+                >
+                  {rotulo}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+
+          <Text style={st.fluxoNota}>
+            O saldo começa em R$ 0,00 no dia 1 e soma entradas e contas na ordem
+            real das datas. No mesmo dia, a entrada entra antes das contas.
+          </Text>
         </View>
-      </View>
+      )}
     </View>
   );
 
   const textoVazio =
-    contasDoMes.length > 0 && filtro !== "todas"
-      ? filtro === "pendentes"
-        ? "Parabéns! Nenhuma conta pendente neste mês."
-        : "Nenhuma conta marcada como paga neste mês ainda."
-      : "Nenhuma conta cadastrada para este mês.";
+    aba === "entradas"
+      ? "Nenhuma entrada neste mês. Toque em “+ Nova entrada” para cadastrar seu salário ou outras rendas."
+      : aba === "fluxo"
+        ? "Cadastre contas e entradas para ver o fluxo do mês."
+        : contasDoMes.length > 0 && filtro !== "todas"
+          ? filtro === "pendentes"
+            ? "Parabéns! Nenhuma conta pendente neste mês."
+            : "Nenhuma conta marcada como paga neste mês ainda."
+          : "Nenhuma conta cadastrada para este mês.";
+
+  const dadosLista =
+    aba === "contas" ? exibidas : aba === "entradas" ? ocorrencias : fluxo.eventos;
+
+  const editandoDividido = Boolean(rendaEdicao && rendaEdicao.grupoId);
+  const modoDividido = (!rendaEdicao && fr.modo === "dividido") || editandoDividido;
+  const previa = calcularDivisao(fr);
+  const rendaOriginal = rendaEdicao
+    ? rendas.find((r) => r.id === rendaEdicao.id)
+    : null;
+  const compPrevia = editandoDividido ? rendaEdicao.compAlvo || mes : mes;
+  const d1Num = parseInt(fr.dia1, 10);
+  const d2Num = parseInt(fr.dia2, 10);
+  const mesPag2Previa = fr.mesSeguinte ? proximoMes(compPrevia) : compPrevia;
 
   return (
     <SafeAreaView style={st.tela} edges={["top", "left", "right"]}>
@@ -1020,24 +2294,56 @@ function MinhasContas() {
       />
 
       <FlatList
-        data={exibidas}
-        keyExtractor={(item) => item.id}
+        data={dadosLista}
+        keyExtractor={(item) => (aba === "contas" ? item.id : item.key)}
+        extraData={abertos}
         ListHeaderComponent={cabecalho}
         ListEmptyComponent={<Text style={st.vazio}>{textoVazio}</Text>}
         contentContainerStyle={{ padding: 16, paddingBottom: 110 }}
-        renderItem={({ item }) => (
-          <ContaItem
-            conta={item}
-            editando={item.id === edicaoId}
-            onEditar={() => iniciarEdicao(item)}
-            onPagar={() => alternarStatus(item.id)}
-            onExcluir={() => excluirConta(item)}
-          />
-        )}
+        renderItem={({ item }) => {
+          if (aba === "contas") {
+            return (
+              <ContaItem
+                conta={item}
+                aberta={!!abertos[item.id]}
+                onToggle={() => alternarAberta(item.id)}
+                editando={item.id === edicaoId}
+                onEditar={() => iniciarEdicao(item)}
+                onPagar={() => alternarStatus(item.id)}
+                onExcluir={() => excluirConta(item)}
+              />
+            );
+          }
+          if (aba === "entradas") {
+            return (
+              <RendaItem
+                ocorrencia={item}
+                aberta={!!abertos[item.key]}
+                onToggle={() => alternarAberta(item.key)}
+                onEditar={() => iniciarEdicaoRenda(item)}
+                onReceber={() => alternarRecebida(item)}
+                onExcluir={() => excluirRenda(item)}
+              />
+            );
+          }
+          return <FluxoItem evento={item} />;
+        }}
       />
 
-      <TouchableOpacity style={st.fab} onPress={abrirNovo} activeOpacity={0.85}>
-        <Text style={st.fabTxt}>+ Nova conta</Text>
+      <TouchableOpacity
+        style={[
+          st.fab,
+          aba === "entradas" && {
+            backgroundColor: "#10b981",
+            shadowColor: "#10b981",
+          },
+        ]}
+        onPress={aba === "entradas" ? abrirNovaRenda : abrirNovo}
+        activeOpacity={0.85}
+      >
+        <Text style={st.fabTxt}>
+          {aba === "entradas" ? "+ Nova entrada" : "+ Nova conta"}
+        </Text>
       </TouchableOpacity>
 
       {!!aviso && (
@@ -1046,7 +2352,7 @@ function MinhasContas() {
         </View>
       )}
 
-      {/* ================= MODAL DO FORMULÁRIO ================= */}
+      {/* ================= MODAL DO FORMULÁRIO DE CONTAS ================= */}
       <Modal
         visible={formAberto}
         animationType="slide"
@@ -1143,7 +2449,6 @@ function MinhasContas() {
                 />
               </View>
 
-              {/* Recorrência (não aparece ao editar uma parcela) */}
               {!edicaoParcelada && (
                 <View style={st.recBox}>
                   <View style={st.recLinha}>
@@ -1244,6 +2549,346 @@ function MinhasContas() {
 
               {edicaoId && (
                 <TouchableOpacity style={st.btnCancelar} onPress={fecharForm}>
+                  <Text style={st.btnCancelarTxt}>Cancelar edição</Text>
+                </TouchableOpacity>
+              )}
+            </ScrollView>
+          </KeyboardAvoidingView>
+        </SafeAreaView>
+      </Modal>
+
+      {/* ================= MODAL DE ENTRADA (SALÁRIO) ================= */}
+      <Modal
+        visible={formRendaAberto}
+        animationType="slide"
+        statusBarTranslucent
+        navigationBarTranslucent
+        onRequestClose={fecharFormRenda}
+      >
+        <SafeAreaView style={st.modalTela}>
+          <KeyboardAvoidingView
+            style={{ flex: 1 }}
+            behavior={Platform.OS === "ios" ? "padding" : undefined}
+          >
+            <View style={st.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={[
+                    st.modalSecao,
+                    rendaEdicao && { color: escuro ? "#fbbf24" : "#b45309" },
+                  ]}
+                >
+                  {editandoDividido
+                    ? "EDITANDO SALÁRIO DIVIDIDO"
+                    : rendaEdicao
+                      ? "EDITANDO ENTRADA"
+                      : "CADASTRAR ENTRADA"}
+                </Text>
+                <Text style={st.modalTitulo}>Salário e outras entradas</Text>
+              </View>
+              <TouchableOpacity style={st.btnX} onPress={fecharFormRenda}>
+                <Text style={st.btnXTxt}>✕</Text>
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView
+              contentContainerStyle={{ padding: 20, gap: 16 }}
+              keyboardShouldPersistTaps="handled"
+            >
+              {!rendaEdicao && (
+                <View>
+                  <Text style={st.label}>Tipo de cadastro</Text>
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    {[
+                      ["simples", "Entrada simples"],
+                      ["dividido", "Salário dividido"],
+                    ].map(([chave, rotulo]) => (
+                      <TouchableOpacity
+                        key={chave}
+                        style={[
+                          st.chip,
+                          { flex: 1, alignItems: "center" },
+                          fr.modo === chave && st.chipAtivo,
+                        ]}
+                        onPress={() => setCampoR("modo", chave)}
+                      >
+                        <Text
+                          style={[
+                            st.chipTxt,
+                            fr.modo === chave && { color: "#fff" },
+                          ]}
+                        >
+                          {rotulo}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </View>
+              )}
+
+              {editandoDividido && (
+                <View style={st.edicaoParcelaBox}>
+                  <Text style={st.edicaoParcelaInfo}>
+                    Competência: {formatarMesAno(compPrevia)}
+                  </Text>
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    {[mesAnterior(mes), mes].map((compOpcao) => (
+                      <TouchableOpacity
+                        key={compOpcao}
+                        style={[
+                          st.chip,
+                          { flex: 1, alignItems: "center" },
+                          compPrevia === compOpcao && st.chipAtivo,
+                        ]}
+                        onPress={() =>
+                          setRendaEdicao((prev) => ({
+                            ...prev,
+                            compAlvo: compOpcao,
+                          }))
+                        }
+                      >
+                        <Text
+                          style={[
+                            st.chipTxt,
+                            compPrevia === compOpcao && { color: "#fff" },
+                          ]}
+                        >
+                          Ref. {formatarMesCurto(compOpcao)}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <Text style={st.dica}>
+                    A alteração vale a partir do salário de{" "}
+                    {formatarMesAno(compPrevia)} em diante. Salários de meses
+                    anteriores continuam intactos.
+                  </Text>
+                </View>
+              )}
+
+              <View>
+                <Text style={st.label}>Descrição</Text>
+                <TextInput
+                  style={[st.input, st.inputTexto]}
+                  value={fr.descricao}
+                  onChangeText={(t) => setCampoR("descricao", t)}
+                  placeholder={
+                    modoDividido
+                      ? "Ex: Salário"
+                      : "Ex: Salário, Freela, Aluguel recebido"
+                  }
+                  placeholderTextColor={cores.placeholder}
+                />
+              </View>
+
+              {modoDividido ? (
+                <>
+                  <View>
+                    <Text style={st.label}>Salário total (R$)</Text>
+                    <TextInput
+                      style={[st.input, st.inputTexto]}
+                      value={fr.total}
+                      onChangeText={(t) => setCampoR("total", t)}
+                      placeholder="0,00"
+                      placeholderTextColor={cores.placeholder}
+                      keyboardType="decimal-pad"
+                    />
+                  </View>
+
+                  <View style={{ flexDirection: "row", gap: 12 }}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={st.label}>% da 1ª parcela</Text>
+                      <TextInput
+                        style={[st.input, st.inputTexto]}
+                        value={fr.pct}
+                        onChangeText={(t) => setCampoR("pct", t)}
+                        keyboardType="decimal-pad"
+                        maxLength={5}
+                      />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={st.label}>Dia da 1ª</Text>
+                      <TextInput
+                        style={[st.input, st.inputTexto]}
+                        value={fr.dia1}
+                        onChangeText={(t) =>
+                          setCampoR("dia1", t.replace(/[^0-9]/g, ""))
+                        }
+                        keyboardType="number-pad"
+                        maxLength={2}
+                      />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={st.label}>Dia da 2ª</Text>
+                      <TextInput
+                        style={[st.input, st.inputTexto]}
+                        value={fr.dia2}
+                        onChangeText={(t) =>
+                          setCampoR("dia2", t.replace(/[^0-9]/g, ""))
+                        }
+                        keyboardType="number-pad"
+                        maxLength={2}
+                      />
+                    </View>
+                  </View>
+
+                  <View style={st.recBox}>
+                    <View style={st.recLinha}>
+                      <Text style={[st.recTitulo, { flex: 1, paddingRight: 10 }]}>
+                        2ª parcela cai no mês seguinte
+                      </Text>
+                      <Switch
+                        value={fr.mesSeguinte}
+                        onValueChange={alternarMesSeguinte}
+                        trackColor={{ true: "#10b981", false: cores.switchOff }}
+                      />
+                    </View>
+                    <Text style={[st.dica, { marginTop: 10 }]}>
+                      Ex.: 40% no dia 20/11 e 60% no dia 05/12 fazem parte do
+                      mesmo salário de Novembro.
+                    </Text>
+
+                    {!rendaEdicao && fr.mesSeguinte && (
+                      <View
+                        style={[
+                          st.recLinha,
+                          {
+                            marginTop: 12,
+                            paddingTop: 12,
+                            borderTopWidth: 1,
+                            borderTopColor: cores.recBorda,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[st.recTitulo, { flex: 1, paddingRight: 10 }]}
+                        >
+                          Incluir também a 2ª parcela do salário anterior neste
+                          mês
+                          {diaValido(d2Num)
+                            ? ` (${formatarData(dataNoMes(mes, d2Num)).slice(
+                                0,
+                                5,
+                              )})`
+                            : ""}
+                        </Text>
+                        <Switch
+                          value={fr.incluirMesAnterior}
+                          onValueChange={(v) =>
+                            setCampoR("incluirMesAnterior", v)
+                          }
+                          trackColor={{
+                            true: "#10b981",
+                            false: cores.switchOff,
+                          }}
+                        />
+                      </View>
+                    )}
+                  </View>
+
+                  <Text style={st.dica}>
+                    {previa && diaValido(d1Num) && diaValido(d2Num)
+                      ? `Salário de ${formatarMesAno(
+                          compPrevia,
+                        )}:\n• 1ª parcela (${pctTexto(
+                          previa.p1,
+                        )}%): ${formatarMoeda(previa.v1)} em ${formatarData(
+                          dataNoMes(compPrevia, d1Num),
+                        )}\n• 2ª parcela (${pctTexto(
+                          previa.p2,
+                        )}%): ${formatarMoeda(previa.v2)} em ${formatarData(
+                          dataNoMes(mesPag2Previa, d2Num),
+                        )}${fr.mesSeguinte ? " (mês seguinte)" : ""}`
+                      : "Informe o salário total, a porcentagem da 1ª parcela (entre 0 e 100) e os dias de pagamento para ver a divisão."}
+                  </Text>
+                </>
+              ) : (
+                <>
+                  <View>
+                    <Text style={st.label}>Valor (R$)</Text>
+                    <TextInput
+                      style={[st.input, st.inputTexto]}
+                      value={fr.valor}
+                      onChangeText={(t) => setCampoR("valor", t)}
+                      placeholder="0,00"
+                      placeholderTextColor={cores.placeholder}
+                      keyboardType="decimal-pad"
+                    />
+                  </View>
+
+                  {fr.fixa ? (
+                    <View>
+                      <Text style={st.label}>Dia do mês em que recebe</Text>
+                      <TextInput
+                        style={[st.input, st.inputTexto]}
+                        value={fr.dia}
+                        onChangeText={(t) =>
+                          setCampoR("dia", t.replace(/[^0-9]/g, ""))
+                        }
+                        placeholder="Ex: 5"
+                        placeholderTextColor={cores.placeholder}
+                        keyboardType="number-pad"
+                        maxLength={2}
+                      />
+                    </View>
+                  ) : (
+                    <DateField
+                      label="Data de recebimento"
+                      value={fr.data}
+                      onChange={(v) => setCampoR("data", v)}
+                    />
+                  )}
+
+                  {!rendaOriginal || rendaOriginal.tipo === "unica" ? (
+                    <View style={st.recBox}>
+                      <View style={st.recLinha}>
+                        <Text style={st.recTitulo}>Repete todo mês</Text>
+                        <Switch
+                          value={fr.fixa}
+                          onValueChange={alternarFixaRenda}
+                          trackColor={{
+                            true: "#10b981",
+                            false: cores.switchOff,
+                          }}
+                        />
+                      </View>
+                      {fr.fixa && (
+                        <Text style={[st.dica, { marginTop: 12 }]}>
+                          Esta entrada aparece todo mês, no dia informado, a
+                          partir de {formatarMesAno(mes)}.
+                        </Text>
+                      )}
+                    </View>
+                  ) : (
+                    <Text style={st.dica}>
+                      Entrada mensal: as alterações valem de{" "}
+                      {formatarMesAno(mes)} em diante. Os meses anteriores
+                      continuam como estavam.
+                    </Text>
+                  )}
+                </>
+              )}
+
+              <TouchableOpacity
+                style={[
+                  st.btnSalvar,
+                  { backgroundColor: rendaEdicao ? "#f59e0b" : "#10b981" },
+                ]}
+                onPress={salvarRenda}
+                activeOpacity={0.85}
+              >
+                <Text
+                  style={[st.btnSalvarTxt, rendaEdicao && { color: "#0f172a" }]}
+                >
+                  {rendaEdicao ? "✓ Salvar alterações" : "+ Adicionar entrada"}
+                </Text>
+              </TouchableOpacity>
+
+              {rendaEdicao && (
+                <TouchableOpacity
+                  style={st.btnCancelar}
+                  onPress={fecharFormRenda}
+                >
                   <Text style={st.btnCancelarTxt}>Cancelar edição</Text>
                 </TouchableOpacity>
               )}
@@ -1355,13 +3000,11 @@ function MinhasContas() {
               {painel === "importar" && importacao && (
                 <>
                   <Text style={st.painelTag}>RESTAURAR BACKUP .JSON</Text>
-                  <Text style={st.painelTitulo}>Backup carregado com sucesso</Text>
+                  <Text style={st.painelTitulo}>
+                    Backup carregado com sucesso
+                  </Text>
                   <Text style={st.painelDesc}>
-                    Encontramos {importacao.lista.length}{" "}
-                    {importacao.lista.length === 1
-                      ? "conta válida"
-                      : "contas válidas"}{" "}
-                    no backup
+                    Encontramos {resumoImportacao(importacao)} no backup
                     {importacao.data
                       ? ` (salvo em ${new Date(
                           importacao.data,
@@ -1581,7 +3224,7 @@ function useTema() {
 
 function TemaProvider({ children }) {
   const sistema = useColorScheme();
-  const [escolhido, setEscolhido] = useState(null); // "claro" | "escuro" | null (segue o sistema)
+  const [escolhido, setEscolhido] = useState(null);
 
   useEffect(() => {
     AsyncStorage.getItem(THEME_STORAGE_KEY)
@@ -1611,7 +3254,7 @@ function criarEstilos(k) {
   return StyleSheet.create({
     tela: { flex: 1, backgroundColor: k.bg },
 
-    /* Hero (igual nos dois temas) */
+    /* Hero */
     hero: {
       backgroundColor: "#1e1b4b",
       borderRadius: 16,
@@ -1706,10 +3349,20 @@ function criarEstilos(k) {
       textTransform: "uppercase",
     },
     kpiValor: { fontSize: 22, fontWeight: "800", marginTop: 4 },
+    kpiValorCompacto: { fontSize: 18 },
+    kpiLinha: { flexDirection: "row", gap: 10 },
 
     /* Lista */
     listaTopo: { marginBottom: 12, gap: 10 },
-    contador: { fontSize: 16, fontWeight: "700", color: k.texto },
+    contadorLinha: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 10,
+    },
+    contador: { fontSize: 16, fontWeight: "700", color: k.texto, flexShrink: 1 },
+    btnTodas: { paddingVertical: 4, paddingHorizontal: 2 },
+    btnTodasTxt: { fontSize: 12, fontWeight: "700", color: k.segTxtAtivo },
     segmento: {
       flexDirection: "row",
       backgroundColor: k.segFundo,
@@ -1750,9 +3403,7 @@ function criarEstilos(k) {
       backgroundColor: k.card,
       borderRadius: 12,
       borderLeftWidth: 4,
-      padding: 14,
       marginBottom: 10,
-      gap: 12,
       shadowColor: "#0f172a",
       shadowOpacity: 0.06,
       shadowRadius: 8,
@@ -1761,20 +3412,30 @@ function criarEstilos(k) {
     },
     itemPaga: { opacity: 0.72 },
     itemEditando: { borderWidth: 2, borderColor: "#f59e0b" },
-    itemTopo: { flexDirection: "row", justifyContent: "space-between" },
+    itemCabeca: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      padding: 14,
+    },
+    itemSub: { flexDirection: "row", alignItems: "center", gap: 8 },
+    itemVence: { fontSize: 12, fontWeight: "600", color: k.muted },
+    itemDireita: { alignItems: "flex-end", gap: 4 },
+    chevron: { fontSize: 10, color: k.muted },
+    itemCorpo: { paddingHorizontal: 14, paddingBottom: 14, gap: 12 },
+    badgesLinha: { flexDirection: "row", gap: 8 },
     pill: {
       alignSelf: "flex-start",
       paddingHorizontal: 10,
-      paddingVertical: 4,
+      paddingVertical: 3,
       borderRadius: 7,
     },
-    pillTxt: { fontSize: 12, fontWeight: "700" },
+    pillTxt: { fontSize: 11, fontWeight: "700" },
     itemTitulo: {
       fontSize: 15,
       fontWeight: "700",
       color: k.texto,
-      marginTop: 6,
-      marginBottom: 4,
+      marginBottom: 6,
     },
     riscado: { textDecorationLine: "line-through", color: k.muted },
     badge: {
@@ -1816,6 +3477,65 @@ function criarEstilos(k) {
     btnReabrirTxt: { color: k.btnReabrirTxt },
     btnExcluir: { backgroundColor: k.btnExcluirBg },
     btnExcluirTxt: { color: k.btnExcluirTxt },
+
+    /* Abas principais */
+    abasBarra: {
+      flexDirection: "row",
+      backgroundColor: k.segFundo,
+      padding: 4,
+      borderRadius: 12,
+      marginBottom: 14,
+    },
+    abaBtn: {
+      flex: 1,
+      paddingVertical: 10,
+      borderRadius: 9,
+      alignItems: "center",
+    },
+    abaBtnAtivo: { backgroundColor: k.segAtivo },
+    abaTxt: { fontSize: 14, fontWeight: "700", color: k.muted },
+    abaTxtAtivo: { color: k.segTxtAtivo },
+
+    /* Entradas */
+    itemValorEntrada: { color: k.itemValorPago },
+
+    /* Fluxo de caixa */
+    fluxoLinha: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 12,
+      backgroundColor: k.card,
+      borderRadius: 12,
+      padding: 12,
+      marginBottom: 8,
+    },
+    fluxoData: {
+      backgroundColor: k.subtle,
+      borderRadius: 8,
+      paddingHorizontal: 8,
+      paddingVertical: 6,
+      minWidth: 50,
+      alignItems: "center",
+    },
+    fluxoDataTxt: { fontSize: 12, fontWeight: "800", color: k.textoSec },
+    fluxoDesc: { fontSize: 14, fontWeight: "700", color: k.texto },
+    fluxoTipo: { fontSize: 11, color: k.muted, marginTop: 2 },
+    fluxoValor: { fontSize: 14, fontWeight: "800" },
+    fluxoSaida: { color: k.textoSec },
+    fluxoSaldo: { fontSize: 11, fontWeight: "600", color: k.muted, marginTop: 2 },
+    fluxoSaldoPos: { color: k.itemValorPago },
+    fluxoSaldoNeg: { color: k.btnExcluirTxt },
+    fluxoResumo: { borderWidth: 1, borderRadius: 12, padding: 12 },
+    fluxoResumoOk: {
+      backgroundColor: k.kpiPagoBg,
+      borderColor: k.kpiPagoBorda,
+    },
+    fluxoResumoNeg: {
+      backgroundColor: k.btnExcluirBg,
+      borderColor: "rgba(225,29,72,0.35)",
+    },
+    fluxoResumoTxt: { fontSize: 13, fontWeight: "700", lineHeight: 19 },
+    fluxoNota: { fontSize: 11, lineHeight: 16, color: k.muted },
 
     /* FAB / Toast */
     fab: {
